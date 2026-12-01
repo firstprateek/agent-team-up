@@ -34,7 +34,7 @@ export function loadWikiHtml(): string {
 
 /** The Content-Security-Policy that lets a page run only its own inline script. */
 function cspFor(html: string): string {
-  const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? '';
+  const script = /<script>([\s\S]*?)<\/script\b[^>]*>/i.exec(html)?.[1] ?? '';
   const hash = createHash('sha256').update(script).digest('base64');
   return [
     "default-src 'none'",
