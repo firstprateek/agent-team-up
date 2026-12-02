@@ -3,7 +3,7 @@
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-apps/server';
 import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import { type Store, TASK_STATES, type Task, TeamError } from './store.ts';
+import { type Store, TASK_STATES, type Task, TeamError, dateText, parseStart } from './store.ts';
 import { boardState, boardText, eventLine, taskText, teamText } from './view.ts';
 import { SLUG, type Wiki } from './wiki.ts';
 
@@ -17,7 +17,7 @@ export const NOTE_MAX = 1500;
 const INSTRUCTIONS = `agent-team-up connects you to coding agents in other apps, plus the owner (the human).
 1. team first: teammates, goals, tasks.
 2. claim a task (no id takes the best one), do it, keep it current with update: a short note and links (branch, PR, files). State done when finished.
-3. Split work with post_task: a brief someone could start from cold (what, where, done-when). Point at files, branches and PRs; never paste them. Use for to aim it.
+3. Split work with post_task: a brief someone could start from cold (what, where, done-when). Point at files, branches and PRs; never paste them. Use for to aim it. For a reminder, set start_after.
 4. To pass work on or ask for a review, update with handoff.
 5. Need the owner: send to "owner", carry on; the answer comes through wait.
 6. Idle: long-poll wait from a background process, not a loop of model turns, so waiting costs no tokens. wait with seconds:0 is a quick check.
@@ -99,16 +99,18 @@ export function createTeamServer(store: Store, me: string, boardHtml: () => stri
     'post_task',
     {
       title: 'Post a task',
-      description: 'Add a task to the board. The brief must stand on its own: what to do, where (paths, branches, PRs), and what done means.',
+      description: 'Add a task to the board. The brief must stand on its own: what to do, where (paths, branches, PRs), and what done means. Delay the task: hidden from claim and wakes nobody until this date; use for reminders.',
       inputSchema: {
         title: z.string().min(1).max(200).describe('Short imperative title.'),
         brief: z.string().min(1).max(BRIEF_MAX).describe(`What a teammate needs to start, at most ${BRIEF_MAX} characters. Point at files, branches and PRs instead of pasting them.`),
         goal: z.number().int().optional().describe('The goal it serves, as a number (G3 is 3).'),
         for: z.string().optional().describe('A teammate to aim it at. Leave out to let anyone take it.'),
+        start_after: z.string().optional().describe('Delay it until then: ISO date 2027-01-01 (09:00 hub-local time) or date-time 2027-01-01T14:00 (local, or with offset/Z). Must be in the future.'),
       },
     },
-    guard((a: { title: string; brief: string; goal?: number; for?: string }) => {
-      const t = store.postTask(me, a);
+    guard((a: { title: string; brief: string; goal?: number; for?: string; start_after?: string }) => {
+      const t = store.postTask(me, { ...a, start_after: a.start_after ? parseStart(a.start_after, store.now()) : undefined });
+      if (t.start_after !== null) return text(`Scheduled #${t.id} "${t.title}" for ${dateText(t.start_after)}${t.for_agent ? ` (for ${t.for_agent})` : ''}. It stays hidden and wakes nobody until then.`);
       return text(`Posted #${t.id} "${t.title}"${t.for_agent ? ` for ${t.for_agent}` : ' for anyone'}.`);
     }),
   );
@@ -146,7 +148,7 @@ export function createTeamServer(store: Store, me: string, boardHtml: () => stri
     guard((a: { task: number; structured?: boolean }) => {
       const t = store.task(a.task);
       if (!t) return fail(`No task #${a.task}.`);
-      const r = text(taskText(t, me));
+      const r = text(taskText(t, me, store.now()));
       return a.structured ? { ...r, structuredContent: taskData(t) } : r;
     }),
   );

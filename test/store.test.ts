@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, test } from 'node:test';
-import { Store, TeamError } from '../src/store.ts';
+import { Store, TeamError, dateText, parseStart } from '../src/store.ts';
 import { boardState, eventLine, teamText } from '../src/view.ts';
 
 let s: Store;
@@ -516,6 +516,112 @@ describe('team stop', () => {
     }
     assert.throws(() => s.resume('owner'), /isn't stopped/);
     assert.ok(s.claim('codex', s.postTask('claude', { title: 'x', brief: 'b' }).id), 'claim works again');
+  });
+});
+
+
+describe('scheduled tasks', () => {
+  const DAY = 86_400_000;
+  let now: number;
+  beforeEach(() => {
+    now = Date.parse('2026-12-01T10:00:00');
+    s.now = () => now;
+  });
+
+  test('a scheduled post wakes nobody, shows as scheduled and cannot be claimed', () => {
+    const t = s.postTask('owner', { title: 'Recheck', brief: 'b', start_after: now + DAY });
+    assert.equal(t.start_after, now + DAY);
+    assert.equal(t.state, 'open');
+    for (const a of ['claude', 'codex', 'gemini']) assert.equal(s.takeInbox(a).events.length, 0);
+    assert.ok(s.recentEvents(10).some((e) => e.kind === 'schedule' && e.audience === 'log' && e.text.includes('scheduled #1 "Recheck" for 2026-12-02')));
+    assert.match(teamText(s, 'claude'), /Scheduled \(not claimable yet\):\n- #1 \[scheduled 2026-12-02/);
+    assert.doesNotMatch(teamText(s, 'claude'), /Open for anyone/);
+    assert.throws(() => s.claim('claude', t.id), /#1 is scheduled for 2026-12-02 10:00; it can't be claimed yet/);
+    assert.equal(s.claim('claude'), undefined, 'best-task skips it');
+    assert.equal(s.update('owner', t.id, { state: 'dropped' }).state, 'dropped', 'the owner can still drop it');
+  });
+
+  test('past or absent start_after behaves as a normal post', () => {
+    const a = s.postTask('claude', { title: 'A', brief: 'b', start_after: now - 1 });
+    const b = s.postTask('claude', { title: 'B', brief: 'b' });
+    assert.equal(a.start_after, null);
+    assert.equal(b.start_after, null);
+    assert.equal(s.takeInbox('codex').events.length, 2);
+  });
+
+  test('releaseDue releases only due tasks, announces once, and is idempotent', () => {
+    const early = s.postTask('claude', { title: 'Early', brief: 'b', start_after: now + 1000, for: 'codex' });
+    const late = s.postTask('claude', { title: 'Late', brief: 'b', start_after: now + DAY });
+    let changes = 0;
+    s.events.on('change', () => changes++);
+    assert.deepEqual(s.releaseDue(now + 500), []);
+    assert.equal(changes, 0);
+    const out = s.releaseDue(now + 2000);
+    assert.deepEqual(out.map((t) => t.id), [early.id]);
+    assert.equal(out[0]!.start_after, null);
+    assert.equal(changes, 1);
+    const inbox = s.takeInbox('codex').events;
+    assert.equal(inbox.length, 1);
+    assert.equal(inbox[0]!.text, 'posted #1 "Early" for codex.');
+    assert.equal(inbox[0]!.kind, 'task');
+    assert.deepEqual(s.releaseDue(now + 2000), []);
+    assert.equal(s.takeInbox('codex').events.length, 0);
+    assert.equal(s.task(late.id)!.start_after, now + DAY);
+    assert.equal(s.claim('codex')!.id, early.id);
+  });
+
+  test('a reminder dropped before its date is cleared silently, never announced', () => {
+    const t = s.postTask('owner', { title: 'Gone', brief: 'b', start_after: now + 1000 });
+    s.update('owner', t.id, { state: 'dropped' });
+    s.takeInbox('claude');
+    assert.deepEqual(s.releaseDue(now + 2000), []);
+    assert.equal(s.takeInbox('claude').events.length, 0);
+    assert.equal(s.task(t.id)!.start_after, null);
+    assert.equal(s.task(t.id)!.state, 'dropped');
+  });
+
+  test('a restart catches up, and claim releases a due task the timer has not yet', () => {
+    const t = s.postTask('claude', { title: 'T', brief: 'b', start_after: now + 1000 });
+    now += DAY;
+    assert.equal(s.claim('codex', t.id)!.state, 'working');
+    assert.equal(s.takeInbox('gemini').events.filter((e) => e.kind === 'task').length, 1);
+    const u = s.postTask('claude', { title: 'U', brief: 'b', start_after: now + 1000 });
+    now += DAY;
+    s.schedule(3_600_000);
+    assert.equal(s.task(u.id)!.start_after, null);
+    s.close();
+  });
+
+  test('an existing database without the column is migrated', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'atu-'));
+    try {
+      const path = join(dir, 'old.db');
+      const old = new Store(path);
+      old.db.exec('ALTER TABLE tasks DROP COLUMN start_after');
+      old.db.exec("INSERT INTO tasks (title, brief, posted_by, created_at, updated_at) VALUES ('Old', 'b', 'owner', 1, 1)");
+      old.close();
+      const fresh = new Store(path);
+      assert.equal(fresh.task(1)!.start_after, null);
+      assert.equal(fresh.postTask('owner', { title: 'N', brief: 'b', start_after: Date.now() + DAY }).start_after !== null, true);
+      fresh.close();
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+});
+
+describe('parseStart', () => {
+  const now = Date.parse('2026-12-01T10:00:00');
+  test('dates, date-times and offsets', () => {
+    assert.equal(parseStart('2027-01-01', now), new Date(2027, 0, 1, 9, 0).getTime());
+    assert.equal(parseStart('2027-01-01T14:30', now), new Date(2027, 0, 1, 14, 30).getTime());
+    assert.equal(parseStart('2027-01-01T14:00Z', now), Date.UTC(2027, 0, 1, 14));
+    assert.equal(parseStart('2027-01-01T14:00:00+02:00', now), Date.UTC(2027, 0, 1, 12));
+    assert.equal(dateText(parseStart('2027-01-01', now)), '2027-01-01');
+  });
+  test('garbage and the past are refused', () => {
+    for (const bad of ['', 'tomorrow', '2027-13-01', '2027-02-30', '2027-01-01T25:00', '01/01/2027']) assert.throws(() => parseStart(bad, now), /start_after/, bad);
+    assert.throws(() => parseStart('2026-11-30', now), /in the past/);
   });
 });
 

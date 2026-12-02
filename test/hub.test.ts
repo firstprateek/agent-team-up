@@ -527,4 +527,22 @@ describe('wiki', () => {
     assert.equal((await ownerFetch('/api/wiki/search?q=x')).status, 404);
     assert.equal((await (await ownerFetch('/api/state')).json()).wiki, false);
   });
+
+  test('post_task start_after: scheduled, quiet, unclaimable; bad dates rejected', async () => {
+    const poster = await connect('claude');
+    const other = await connect('codex');
+    await call(other, 'wait', { seconds: 0 });
+    await assert.rejects(call(poster, 'post_task', { title: 'X', brief: 'b', start_after: 'someday' }), /ISO 8601/);
+    await assert.rejects(call(poster, 'post_task', { title: 'X', brief: 'b', start_after: '2020-01-01' }), /in the past/);
+    const out = await call(poster, 'post_task', { title: 'Recheck overrides', brief: 'b', start_after: '2999-01-01' });
+    assert.match(out, /Scheduled #\d+ "Recheck overrides" for 2999-01-01/);
+    assert.doesNotMatch(await call(other, 'wait', { seconds: 0 }), /Recheck/);
+    const team = await call(other, 'team');
+    assert.match(team, /Scheduled \(not claimable yet\):\n- #\d+ \[scheduled 2999-01-01\] Recheck overrides/);
+    const id = Number(/#(\d+)/.exec(out)![1]);
+    await assert.rejects(call(other, 'claim', { task: id }), /scheduled for 2999-01-01/);
+    assert.match(await call(other, 'task', { task: id }), /\[scheduled 2999-01-01\]/);
+    await poster.close();
+    await other.close();
+  });
 });

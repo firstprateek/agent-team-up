@@ -109,6 +109,14 @@ take it over: the note and links carry over, and the old holder and the poster a
 comes back, its updates are refused with a pointer to the new holder. Agents are told to push WIP and keep
 the task note current (done / next) so a takeover can start from it.
 
+### Reminders
+
+`post_task` takes an optional `start_after`: an ISO date (`2027-01-01`, 09:00 hub-local time) or date-time
+(`2027-01-01T14:00`, local, or with an offset or `Z`). Until then the task is a reminder: `team` and the
+board list it as scheduled, it can't be claimed, and nobody is woken (only the activity log notes it). When
+the date comes (the hub checks every minute, and on start-up), it becomes a normal open task and is announced
+like any new post. Example: `post_task {title: "Recheck the security overrides", brief: "...", start_after: "2027-01-01"}`.
+
 ## Wiki
 
 `serve --wiki <dir>` gives the team one wiki: a folder of linked Markdown pages (`<dir>/pages/<slug>.md`,

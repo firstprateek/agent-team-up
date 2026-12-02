@@ -46,6 +46,8 @@ export interface Task {
   state: TaskState;
   note: string;
   links: string;
+  /** Epoch ms before which the task is a hidden reminder: unclaimable, wakes nobody. NULL once released. */
+  start_after: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -88,6 +90,37 @@ const RESERVED = new Set(['all', 'owner', 'log', 'you', 'me', 'team']);
 const SESSION_DAYS = 30;
 /** Names of agents resting right now; takes the current time as its one parameter. */
 const RESTING = "SELECT name FROM agents WHERE status = 'resting' AND (resting_until IS NULL OR resting_until > ?)";
+
+/** A date for people: `2027-01-01`, with the time when it isn't 09:00 sharp (hub-local). */
+export function dateText(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  const day = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return d.getHours() === 9 && d.getMinutes() === 0 ? day : `${day} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** Parses an ISO date (09:00 local) or date-time (local unless it has an offset or Z) into epoch ms. */
+export function parseStart(v: string, now: number): number {
+  const s = v.trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(s);
+  if (!m) throw new TeamError(`start_after "${v}" isn't an ISO 8601 date (2027-01-01) or date-time (2027-01-01T14:00).`);
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const timed = m[4] !== undefined;
+  const [hh, mi, ss] = [timed ? Number(m[4]) : 9, timed ? Number(m[5]) : 0, Number(m[6] ?? 0)];
+  if (mo < 1 || mo > 12 || d < 1 || hh > 23 || mi > 59 || ss > 59) throw new TeamError(`start_after "${v}" isn't a real date.`);
+  let ms: number;
+  if (m[7]) {
+    const off = m[7].toUpperCase() === 'Z' ? 0 : (m[7].startsWith('-') ? -1 : 1) * (Number(m[7].slice(1, 3)) * 60 + Number(m[7].slice(-2)));
+    ms = Date.UTC(y, mo - 1, d, hh, mi, ss) - off * 60_000;
+    if (new Date(Date.UTC(y, mo - 1, d)).getUTCDate() !== d) throw new TeamError(`start_after "${v}" isn't a real date.`);
+  } else {
+    const dt = new Date(y, mo - 1, d, hh, mi, ss);
+    if (dt.getDate() !== d || dt.getMonth() !== mo - 1) throw new TeamError(`start_after "${v}" isn't a real date.`);
+    ms = dt.getTime();
+  }
+  if (ms <= now) throw new TeamError(`start_after "${v}" is in the past.`);
+  return ms;
+}
 
 export function hashKey(key: string): string {
   return createHash('sha256').update(key).digest('hex');
@@ -197,6 +230,9 @@ export class Store {
         expires_at INTEGER NOT NULL
       );
     `);
+    // Migration: tasks.start_after arrived after the first release.
+    const cols = this.db.prepare('PRAGMA table_info(tasks)').all() as unknown as { name: string }[];
+    if (!cols.some((c) => c.name === 'start_after')) this.db.exec('ALTER TABLE tasks ADD COLUMN start_after INTEGER');
     this.events.setMaxListeners(0);
   }
 
@@ -215,12 +251,57 @@ export class Store {
     this.watcher.unref();
   }
 
+  private scheduler?: NodeJS.Timeout;
+
+  /** Releases due scheduled tasks now (so a restart catches up) and then every `intervalMs`. */
+  schedule(intervalMs = 60_000): void {
+    this.releaseDue();
+    this.scheduler = setInterval(() => {
+      try {
+        this.releaseDue();
+      } catch {
+        // A busy database: try again on the next tick.
+      }
+    }, intervalMs);
+    this.scheduler.unref();
+  }
+
+  /** Turns every scheduled task whose date has come into a normal one: it is announced like a fresh post. */
+  releaseDue(now = this.now()): Task[] {
+    const out = this.tx(() => this.releaseInner(now));
+    if (out.length) this.changed();
+    return out;
+  }
+
+  private releaseInner(now: number): Task[] {
+    // A reminder dropped (or otherwise moved on) before its date is cleared silently, not announced.
+    this.db.prepare("UPDATE tasks SET start_after = NULL WHERE start_after IS NOT NULL AND start_after <= ? AND state <> 'open'").run(now);
+    const due = this.db.prepare('SELECT * FROM tasks WHERE start_after IS NOT NULL AND start_after <= ? ORDER BY id').all(now) as unknown as Task[];
+    for (const t of due) {
+      this.db.prepare('UPDATE tasks SET start_after = NULL, updated_at = ? WHERE id = ?').run(now, t.id);
+      this.log(this.postedEvent(t));
+    }
+    return due.map((t) => this.task(t.id)!);
+  }
+
+  private postedEvent(t: Task): Omit<TeamEvent, 'id' | 'at'> {
+    return {
+      sender: t.posted_by,
+      audience: t.for_agent ?? 'all',
+      kind: 'task',
+      task_id: t.id,
+      goal_id: t.goal_id,
+      text: `posted #${t.id} "${t.title}"${t.for_agent ? ` for ${t.for_agent}` : ''}.`,
+    };
+  }
+
   private dataVersion(): number {
     return Number((this.db.prepare('PRAGMA data_version').get() as { data_version: number }).data_version);
   }
 
   close(): void {
     if (this.watcher) clearInterval(this.watcher);
+    if (this.scheduler) clearInterval(this.scheduler);
     this.db.close();
   }
 
@@ -467,7 +548,7 @@ export class Store {
     return t;
   }
 
-  postTask(by: string, p: { title: string; brief: string; goal?: number | null; for?: string | null }): Task {
+  postTask(by: string, p: { title: string; brief: string; goal?: number | null; for?: string | null; start_after?: number | null }): Task {
     const title = p.title.trim();
     const brief = p.brief.trim();
     if (!title) throw new TeamError('A task needs a title.');
@@ -482,18 +563,16 @@ export class Store {
     const id = this.tx(() => {
       if (by !== 'owner') this.requireRunning();
       const now = this.now();
+      const later = p.start_after != null && p.start_after > now ? p.start_after : null;
       const r = this.db
-        .prepare('INSERT INTO tasks (goal_id, title, brief, for_agent, posted_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(p.goal ?? null, title, brief, forAgent, by, now, now);
+        .prepare('INSERT INTO tasks (goal_id, title, brief, for_agent, posted_by, start_after, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(p.goal ?? null, title, brief, forAgent, by, later, now, now);
       const id = Number(r.lastInsertRowid);
-      this.log({
-        sender: by,
-        audience: forAgent ?? 'all',
-        kind: 'task',
-        task_id: id,
-        goal_id: p.goal ?? null,
-        text: `posted #${id} "${title}"${forAgent ? ` for ${forAgent}` : ''}.`,
-      });
+      if (later !== null) {
+        this.log({ sender: by, audience: 'log', kind: 'schedule', task_id: id, goal_id: p.goal ?? null, text: `scheduled #${id} "${title}" for ${dateText(later)}.` });
+      } else {
+        this.log(this.postedEvent(this.task(id)!));
+      }
       return id;
     });
     this.changed();
@@ -507,12 +586,15 @@ export class Store {
 
   /** Claims task `id`, or the best open task for `agent`. Returns undefined when there is nothing to take. */
   claim(agent: string, id?: number, opts: { mineOnly?: boolean } = {}): Task | undefined {
+    let released = false;
     const out = this.tx(() => {
       this.requireRunning();
       this.back(agent);
+      released = this.releaseInner(this.now()).length > 0; // due reminders count as posted before anything is picked
       let t: Task | undefined;
       if (id !== undefined) {
         t = this.requireTask(id);
+        if (t.start_after !== null) throw new TeamError(`#${id} is scheduled for ${dateText(t.start_after)}; it can't be claimed yet.`);
         if (t.claimed_by === agent && t.state !== 'done' && t.state !== 'dropped') return t;
         const why = this.paused(t);
         if (why) {
@@ -545,7 +627,7 @@ export class Store {
         t = this.db
           .prepare(
             `SELECT t.* FROM tasks t LEFT JOIN goals g ON g.id = t.goal_id
-             WHERE t.state = 'open' AND t.claimed_by IS NULL AND (t.goal_id IS NULL OR g.state = 'open')
+             WHERE t.state = 'open' AND t.claimed_by IS NULL AND t.start_after IS NULL AND (t.goal_id IS NULL OR g.state = 'open')
                AND ${who}
              ORDER BY CASE WHEN t.for_agent = ? THEN 0 WHEN t.for_agent IS NULL THEN 1 ELSE 2 END, t.id LIMIT 1`,
           )
@@ -558,7 +640,7 @@ export class Store {
       this.log({ sender: agent, audience: 'log', kind: 'claim', task_id: t.id, goal_id: t.goal_id, text: `claimed #${t.id} "${t.title}".` });
       return this.task(t.id);
     });
-    if (out) this.changed();
+    if (out || released) this.changed();
     return out;
   }
 
