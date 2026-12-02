@@ -570,6 +570,16 @@ describe('scheduled tasks', () => {
     assert.equal(s.claim('codex')!.id, early.id);
   });
 
+  test('a reminder dropped before its date is cleared silently, never announced', () => {
+    const t = s.postTask('owner', { title: 'Gone', brief: 'b', start_after: now + 1000 });
+    s.update('owner', t.id, { state: 'dropped' });
+    s.takeInbox('claude');
+    assert.deepEqual(s.releaseDue(now + 2000), []);
+    assert.equal(s.takeInbox('claude').events.length, 0);
+    assert.equal(s.task(t.id)!.start_after, null);
+    assert.equal(s.task(t.id)!.state, 'dropped');
+  });
+
   test('a restart catches up, and claim releases a due task the timer has not yet', () => {
     const t = s.postTask('claude', { title: 'T', brief: 'b', start_after: now + 1000 });
     now += DAY;

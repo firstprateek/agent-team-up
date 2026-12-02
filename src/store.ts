@@ -274,6 +274,8 @@ export class Store {
   }
 
   private releaseInner(now: number): Task[] {
+    // A reminder dropped (or otherwise moved on) before its date is cleared silently, not announced.
+    this.db.prepare("UPDATE tasks SET start_after = NULL WHERE start_after IS NOT NULL AND start_after <= ? AND state <> 'open'").run(now);
     const due = this.db.prepare('SELECT * FROM tasks WHERE start_after IS NOT NULL AND start_after <= ? ORDER BY id').all(now) as unknown as Task[];
     for (const t of due) {
       this.db.prepare('UPDATE tasks SET start_after = NULL, updated_at = ? WHERE id = ?').run(now, t.id);
