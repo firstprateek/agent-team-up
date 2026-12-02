@@ -193,6 +193,7 @@ export async function main(argv: string[]): Promise<void> {
         if (!(stale > 0)) fail(`--stale-minutes ${values['stale-minutes']} isn't a number of minutes.`);
         store.staleMs = stale * 60_000;
         store.watch();
+        store.schedule();
         let wiki: WikiConfig | undefined;
         if (values.wiki) {
           const dir = resolve(values.wiki.replace(/^~(?=\/|$)/, homedir()));

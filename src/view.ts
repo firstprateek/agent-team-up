@@ -1,6 +1,6 @@
 // Turns store state into the short text agents read and the JSON the board draws.
 
-import { type Agent, type Goal, type PauseState, type Question, type Store, type Task, type TeamEvent, clip } from './store.ts';
+import { type Agent, type Goal, type PauseState, type Question, type Store, type Task, type TeamEvent, clip, dateText } from './store.ts';
 
 const DAY = 86_400_000;
 
@@ -18,7 +18,10 @@ export function until(ms: number, now: number): string {
   return m < 120 ? `for ${m}m more` : `for ${Math.round(m / 60)}h more`;
 }
 
-function taskLine(t: Task, me: string): string {
+function taskLine(t: Task, me: string, now = 0): string {
+  if (isScheduled(t, now)) {
+    return `#${t.id} [scheduled ${dateText(t.start_after!)}${t.for_agent !== null ? `, for ${t.for_agent === me ? 'you' : t.for_agent}` : ''}] ${oneLine(t.title)}${t.goal_id !== null ? ` (G${t.goal_id})` : ''}`;
+  }
   const who =
     t.claimed_by !== null
       ? t.claimed_by === me
@@ -28,6 +31,11 @@ function taskLine(t: Task, me: string): string {
         ? `for ${t.for_agent === me ? 'you' : t.for_agent}`
         : '';
   return `#${t.id} [${t.state}${who ? `, ${who}` : ''}] ${oneLine(t.title)}${t.goal_id !== null ? ` (G${t.goal_id})` : ''}`;
+}
+
+/** A reminder whose date hasn't come: not claimable, not announced. */
+export function isScheduled(t: Task, now: number): boolean {
+  return t.start_after !== null && t.start_after > now;
 }
 
 function agentLine(a: Agent, tasks: Task[], me: string, now: number): string {
@@ -49,7 +57,7 @@ export function teamText(store: Store, me: string): string {
   const now = store.now();
   const agents = store.agents();
   const goals = store.goals();
-  const tasks = store.tasks();
+  let tasks = store.tasks();
   const questions = store.openQuestions();
   const unread = store.unread(me);
   const stop = store.pauseState();
@@ -59,6 +67,8 @@ export function teamText(store: Store, me: string): string {
   for (const a of agents) lines.push(agentLine(a, tasks, me, now));
   lines.push('', goals.length ? 'Goals:' : 'Goals: none yet. The owner posts them on the board.');
   for (const g of goals) lines.push(`- G${g.id} ${oneLine(g.title)}${g.detail ? ` — ${clip(g.detail, 80)}` : ''}`);
+  const scheduled = tasks.filter((t) => isScheduled(t, now));
+  tasks = tasks.filter((t) => !scheduled.includes(t));
   const mine = tasks.filter((t) => t.claimed_by === me);
   const forMe = tasks.filter((t) => t.state === 'open' && t.claimed_by === null && t.for_agent === me);
   const open = tasks.filter((t) => t.state === 'open' && t.claimed_by === null && t.for_agent === null);
@@ -67,20 +77,21 @@ export function teamText(store: Store, me: string): string {
   const section = (title: string, list: Task[], cap = Infinity) => {
     if (!list.length) return;
     lines.push('', title);
-    for (const t of list.slice(0, cap)) lines.push(`- ${taskLine(t, me)}`);
+    for (const t of list.slice(0, cap)) lines.push(`- ${taskLine(t, me, now)}`);
     if (list.length > cap) lines.push(`- +${list.length - cap} more (task N reads one; board shows all)`);
   };
   section('Yours:', mine);
   section('Waiting for you:', forMe);
   section('Open for anyone:', open);
   section("Teammates' tasks:", others, 5);
+  section('Scheduled (not claimable yet):', scheduled, 5);
   const paused = [...pausedOthers].map((t) => ({ t, why: store.paused(t) }));
   if (paused.length) {
     lines.push('', 'Paused:');
     for (const { t, why } of paused.slice(0, 5)) lines.push(`- #${t.id} "${clip(oneLine(t.title), 50)}" — paused (${why}). claim ${t.id} to take over.`);
     if (paused.length > 5) lines.push(`- +${paused.length - 5} more`);
   }
-  if (!mine.length && !forMe.length && !open.length && !others.length) lines.push('', 'Tasks: none open.');
+  if (!mine.length && !forMe.length && !open.length && !others.length && !scheduled.length) lines.push('', 'Tasks: none open.');
   const mineAsked = questions.filter((q) => q.asker === me);
   lines.push('');
   if (questions.length) {
@@ -90,8 +101,8 @@ export function teamText(store: Store, me: string): string {
   return lines.join('\n');
 }
 
-export function taskText(t: Task, me: string): string {
-  const lines = [taskLine(t, me), '', 'Brief:', indent(t.brief)];
+export function taskText(t: Task, me: string, now = Date.now()): string {
+  const lines = [taskLine(t, me, now), '', 'Brief:', indent(t.brief)];
   if (t.note) lines.push('', 'Latest note:', indent(t.note));
   if (t.links) lines.push(`Links: ${oneLine(t.links)}`);
   lines.push('', `Posted by ${t.posted_by === me ? 'you' : t.posted_by}.`);
@@ -153,12 +164,12 @@ export function boardText(s: BoardState): string {
     const ts = s.tasks.filter((t) => t.goal_id === g.id);
     const done = ts.filter((t) => t.state === 'done').length;
     lines.push(`G${g.id} ${g.title} [${g.state}] — ${done}/${ts.length} tasks done`);
-    for (const t of ts) lines.push(`  ${taskLine(t, '')}`);
+    for (const t of ts) lines.push(`  ${taskLine(t, '', s.now)}`);
   }
   const loose = s.tasks.filter((t) => t.goal_id === null);
   if (loose.length) {
     lines.push('No goal');
-    for (const t of loose) lines.push(`  ${taskLine(t, '')}`);
+    for (const t of loose) lines.push(`  ${taskLine(t, '', s.now)}`);
   }
   if (!lines.length) lines.push('No goals or tasks yet.');
   if (s.stopped) lines.unshift(`TEAM STOPPED by ${s.stopped.by}: ${s.stopped.reason}`, '');

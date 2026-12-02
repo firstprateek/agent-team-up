@@ -430,12 +430,23 @@ details[open] > summary::before { content: "▾"; }
 
     const openGoals = s.goals.filter((g) => g.state === 'open');
     const closedGoals = s.goals.filter((g) => g.state !== 'open');
-    const loose = s.tasks.filter((t) => t.goal_id === null || !goalById.has(t.goal_id));
-    const cards = openGoals.map((g) => goalCard(g, s.tasks.filter((t) => t.goal_id === g.id)));
+    // Reminders waiting for their date stay out of the goals' work.
+    const sched = s.tasks.filter((t) => t.start_after && t.start_after > s.now);
+    const live = s.tasks.filter((t) => !sched.includes(t));
+    const loose = live.filter((t) => t.goal_id === null || !goalById.has(t.goal_id));
+    const cards = openGoals.map((g) => goalCard(g, live.filter((t) => t.goal_id === g.id)));
     if (loose.length) cards.push(looseCard(loose));
+    if (sched.length) {
+      cards.push(h('div', { class: 'card' },
+        h('div', { class: 'goal-head' }, h('span', { class: 'title' }, 'Scheduled'), h('span', { class: 'goal-meta' }, h('span', { class: 'small' }, sched.length + ' waiting'))),
+        h('ul', { class: 'tasks' }, sched.map((t) => h('li', { class: 'open' },
+          h('span', { class: 'id' }, '#' + t.id),
+          h('div', { class: 't' }, h('span', { class: 'pill s-open' }, 'scheduled'), h('span', { class: 'title' }, t.title)),
+          h('span', { class: 'who' }, new Date(t.start_after).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })))))));
+    }
     if (closedGoals.length) {
       cards.push(drawer('closed-goals', 'section-drawer', 'Completed goals (' + closedGoals.length + ')',
-        h('div', { class: 'drawer-body stack' }, closedGoals.map((g) => goalCard(g, s.tasks.filter((t) => t.goal_id === g.id))))));
+        h('div', { class: 'drawer-body stack' }, closedGoals.map((g) => goalCard(g, live.filter((t) => t.goal_id === g.id))))));
     }
     $('goals').replaceChildren(...(cards.length ? cards : [h('div', { class: 'empty' }, inApp ? 'No goals yet.' : 'No goals yet. Use + Goal above.')]));
 
