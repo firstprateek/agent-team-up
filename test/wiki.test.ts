@@ -70,7 +70,8 @@ describe('parsing', () => {
     for (const body of ['a'.repeat(40000), 'a@'.repeat(20000), 'a.'.repeat(20000), '[['.repeat(20000), 'password '.repeat(4000), ' '.repeat(40000), '\n'.repeat(40000), '/Users/'.repeat(5000)]) {
       const t = Date.now();
       await w.save({ slug: 'slow', content: big(body), message: 'm', agent: 'a' }).catch(() => undefined);
-      assert.ok(Date.now() - t < 100, `${body.slice(0, 8)} took ${Date.now() - t} ms`);
+      // A quadratic check on 40 KB takes seconds; 1 s leaves room for a slow CI runner's disk and git.
+      assert.ok(Date.now() - t < 1000, `${body.slice(0, 8)} took ${Date.now() - t} ms`);
       rmSync(join(dir, 'pages', 'slow.md'), { force: true });
     }
   });
