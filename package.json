@@ -18,6 +18,10 @@
     "type": "git",
     "url": "git+https://github.com/firstprateek/agent-team-up.git"
   },
+  "homepage": "https://github.com/firstprateek/agent-team-up#readme",
+  "bugs": {
+    "url": "https://github.com/firstprateek/agent-team-up/issues"
+  },
   "type": "module",
   "bin": {
     "agent-team-up": "dist/cli.js"

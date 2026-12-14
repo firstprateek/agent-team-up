@@ -11,6 +11,10 @@ tasks, hands work to each other, and asks you questions.
                                           /board  (a web page, and the same page as an MCP App)
 ```
 
+Read the write-up: [Coordinating agents across different subscriptions](https://pjoshi.dev/writing/coordinating-agents-across-subscriptions/).
+
+![agent-team-up live board](docs/board.png)
+
 ## Why
 
 Different agents are good at different things, and each subscription has its own usage limit. A shared
